@@ -1,0 +1,304 @@
+import numpy as np
+from scipy.integrate import solve_ivp, simpson
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+# ============================================================
+# Parameters from Table 6.2 (SVEI3RD) and Table 6.3 (SVEIRD)
+# ============================================================
+N = 5_430_000  # Mazowsze population
+
+params_d1 = dict(beta=1.0523, alpha=0.1187, sigma=0.4875, gamma=0.0074,
+                 p1=0.1716, p2=0.2873, delta=0.3720, mu=0.0007, R0=2.99)
+params_d2 = dict(beta=0.6841, alpha=0.0963, sigma=0.0463, gamma=0.0815,
+                 p1=0.0183, p2=0.2140, delta=0.3287, mu=0.0006, R0=1.73)
+
+# Abstract insurance assumptions (Table 5.4)
+delta_f = 0.03 / 365
+c1, c2, c3 = 0.2, 1.0, 3.0
+b_d = 50.0
+
+# Product assumptions (Table 5.1)
+health = dict(b1=50, b2=200, b3=1000, q=0, c_death=100_000, label="Ubezp. zdrowotne")
+travel = dict(b1=50, b2=500, b3=1000, q=20, c_death=10_000, label="Ubezp. podróżne")
+
+T_LONG = 365
+HORIZONS = [30, 60]
+LOADINGS = [0.0, 0.10, 0.20]
+
+# ============================================================
+# ODE solver
+# ============================================================
+def svei3rd_ode(t, y, p):
+    S, V, E, I1, I2, I3, R, D = y
+    I_total = I1 + I2 + I3
+    dS = -p['beta']*S*I_total/N - p['alpha']*S
+    dV = p['alpha']*S - p['sigma']*p['beta']*V*I_total/N
+    dE = p['beta']*S*I_total/N + p['sigma']*p['beta']*V*I_total/N - p['gamma']*E
+    dI1 = p['gamma']*E - p['p1']*I1
+    dI2 = p['p1']*I1 - p['p2']*I2
+    dI3 = p['p2']*I2 - p['delta']*I3 - p['mu']*I3
+    dR = p['delta']*I3
+    dD = p['mu']*I3
+    return [dS, dV, dE, dI1, dI2, dI3, dR, dD]
+
+def initial_conditions(p):
+    V0 = 0.50 * N
+    I1_0, I2_0, I3_0 = 500.0, 50.0, 10.0
+    E0 = 200.0
+    R0_init = 0.05 * N
+    D0 = 1000.0
+    S0 = N - V0 - E0 - I1_0 - I2_0 - I3_0 - R0_init - D0
+    return [S0, V0, E0, I1_0, I2_0, I3_0, R0_init, D0]
+
+def solve_model(p, T):
+    y0 = initial_conditions(p)
+    t_eval = np.linspace(0, T, T+1)
+    sol = solve_ivp(svei3rd_ode, (0, T), y0, args=(p,), t_eval=t_eval,
+                    method='RK45', max_step=1.0, rtol=1e-9, atol=1e-9)
+    return sol.t, sol.y  # t, (S, V, E, I1, I2, I3, R, D)
+
+# ============================================================
+# 1. TABLE 5.4 — Abstract APV and net premiums (T=365)
+# ============================================================
+def compute_abstract_apv(p, label):
+    t, Y = solve_model(p, T_LONG)
+    S, V, E, I1, I2, I3, R, D = Y
+    disc = np.exp(-delta_f * t)
+
+    a_prem = simpson(disc * (S + V), x=t)
+    a_i1 = simpson(disc * I1, x=t)
+    a_i2 = simpson(disc * I2, x=t)
+    a_i3 = simpson(disc * I3, x=t)
+    a_i = a_i1 + a_i2 + a_i3
+    a_ben = c1*a_i1 + c2*a_i2 + c3*a_i3
+    A_d = b_d * p['mu'] * a_i3
+    P_svei3rd = (a_ben + A_d) / a_prem
+    P_sir = a_i / a_prem
+
+    # Reserve (undiscounted, eq 5.15 with abstract c_k)
+    prem_flow = P_svei3rd * (S + V)
+    ben_flow = c1*I1 + c2*I2 + c3*I3 + b_d*p['mu']*I3
+    net_flow = prem_flow - ben_flow
+    reserve = np.zeros_like(t)
+    for i in range(1, len(t)):
+        reserve[i] = reserve[i-1] + 0.5*(net_flow[i-1]+net_flow[i])*(t[i]-t[i-1])
+
+    return dict(a_prem=a_prem, a_i1=a_i1, a_i2=a_i2, a_i3=a_i3, a_i=a_i,
+                a_ben=a_ben, A_d=A_d, P=P_svei3rd, P_sir=P_sir,
+                reserve=reserve, t=t, S=S, V=V, E=E, I1=I1, I2=I2, I3=I3, R=R, D=D)
+
+print("=" * 70)
+print("  TABELA 5.4 — Składki netto i APV (T=365, parametry abstrakcyjne)")
+print("=" * 70)
+r1 = compute_abstract_apv(params_d1, "D1")
+r2 = compute_abstract_apv(params_d2, "D2")
+for key, lbl in [('a_prem','a^prem_T'), ('a_i1','a^i1_T'), ('a_i2','a^i2_T'),
+                  ('a_i3','a^i3_T'), ('a_i','a^i_T łącznie'),
+                  ('a_ben','APV świadcz. ciągłych'), ('A_d','APV śmierci')]:
+    print(f"  {lbl:<30s} {r1[key]:>16,.0f}  {r2[key]:>16,.0f}")
+print(f"  {'P_SVEI3RD':<30s} {r1['P']:>16.5f}  {r2['P']:>16.5f}")
+print(f"  {'P_SIR-equiv':<30s} {r1['P_sir']:>16.5f}  {r2['P_sir']:>16.5f}")
+print(f"  {'Stosunek P_D2/P_D1':<30s} {r2['P']/r1['P']:>16.4f}")
+
+# Reserve table (Table 5.7)
+print("\n  TABELA 5.7 — Rezerwa V(P,t) [j.p.]")
+print(f"  {'t (dni)':<10s} {'Dawka 1':>14s} {'Dawka 2':>14s}")
+for d in [0, 30, 60, 90, 120, 180, 270, 365]:
+    print(f"  {d:<10d} {r1['reserve'][d]:>14,.0f} {r2['reserve'][d]:>14,.0f}")
+for r, lbl in [(r1,"D1"),(r2,"D2")]:
+    pk = np.argmax(r['reserve'])
+    print(f"  Maks ({lbl}): {r['reserve'][pk]:,.0f} w t={pk}")
+
+# ============================================================
+# 2. TABLES 5.5, 5.6 — Product premiums with loadings
+# ============================================================
+def compute_product_premium(p, prod, T):
+    t, Y = solve_model(p, T)
+    S, V, E, I1, I2, I3, R, D = Y
+
+    int_I1 = simpson(I1, x=t)
+    int_I2 = simpson(I2, x=t)
+    int_I3 = simpson(I3, x=t)
+    int_E = simpson(E, x=t)
+    int_SV = simpson(S + V, x=t)
+    delta_D = D[-1] - D[0]
+
+    benefits = (prod['b1']*int_I1 + prod['b2']*int_I2 +
+                prod['b3']*int_I3 + prod['q']*int_E +
+                prod['c_death']*delta_D)
+
+    if prod['q'] == 0:  # health: continuous premium
+        pi_fair = benefits / int_SV  # PLN/os./dzień
+    else:  # travel: one-off premium
+        pi_fair = benefits / (S[0] + V[0])  # PLN/os.
+
+    return pi_fair, dict(int_I1=int_I1, int_I2=int_I2, int_I3=int_I3,
+                         int_E=int_E, int_SV=int_SV, delta_D=delta_D,
+                         benefits=benefits, t=t, Y=Y)
+
+print("\n" + "=" * 70)
+print("  TABELA 5.5 — Składki ubezpieczenia zdrowotnego (PLN/os./dzień)")
+print("=" * 70)
+print(f"  {'Okres':<12s} {'Loading':<12s} {'30-dniowe':>14s} {'60-dniowe':>14s}")
+for p, dlbl in [(params_d1,"Dawka 1"),(params_d2,"Dawka 2")]:
+    for lam, llbl in [(0,"0%"),(0.10,"10%"),(0.20,"20%")]:
+        vals = []
+        for T in HORIZONS:
+            pi, _ = compute_product_premium(p, health, T)
+            vals.append(pi * (1 + lam))
+        print(f"  {dlbl:<12s} {llbl:<12s} {vals[0]:>14.4f} {vals[1]:>14.4f}")
+
+print("\n" + "=" * 70)
+print("  TABELA 5.6 — Składki ubezpieczenia podróżnego (PLN/os., jednorazowo)")
+print("=" * 70)
+print(f"  {'Okres':<12s} {'Loading':<12s} {'30-dniowe':>14s} {'60-dniowe':>14s}")
+for p, dlbl in [(params_d1,"Dawka 1"),(params_d2,"Dawka 2")]:
+    for lam, llbl in [(0,"0%"),(0.10,"10%"),(0.20,"20%")]:
+        vals = []
+        for T in HORIZONS:
+            pi, _ = compute_product_premium(p, travel, T)
+            vals.append(pi * (1 + lam))
+        print(f"  {dlbl:<12s} {llbl:<12s} {vals[0]:>14.2f} {vals[1]:>14.2f}")
+
+# ============================================================
+# 3. TABLES 5.8–5.11 — Product reserves at end of period
+# ============================================================
+def compute_product_reserve(p, prod, T, loading):
+    pi_fair, info = compute_product_premium(p, prod, T)
+    pi = pi_fair * (1 + loading)
+    t, Y = info['t'], info['Y']
+    S, V, E, I1, I2, I3, R, D = Y
+
+    if prod['q'] == 0:  # health: continuous premium
+        prem_flow = pi * (S + V)
+    else:  # travel: one-off at t=0
+        prem_flow = np.zeros_like(t)
+        # lump sum at t=0 spread as impulse
+        # Reserve = pi*(S(0)+V(0)) - cumulative benefits
+        pass
+
+    ben_flow = (prod['b1']*I1 + prod['b2']*I2 + prod['b3']*I3 +
+                prod['q']*E + prod['c_death']*p['mu']*I3)
+
+    if prod['q'] == 0:  # health
+        net = prem_flow - ben_flow
+        reserve = np.zeros_like(t)
+        for i in range(1, len(t)):
+            reserve[i] = reserve[i-1] + 0.5*(net[i-1]+net[i])*(t[i]-t[i-1])
+    else:  # travel
+        total_prem = pi * (S[0] + V[0])
+        cum_ben = np.zeros_like(t)
+        for i in range(1, len(t)):
+            cum_ben[i] = cum_ben[i-1] + 0.5*(ben_flow[i-1]+ben_flow[i])*(t[i]-t[i-1])
+        reserve = total_prem - cum_ben
+
+    return reserve, t, pi_fair
+
+def print_reserve_table(prod, table_nums):
+    for Ti, tnum in zip(HORIZONS, table_nums):
+        print(f"\n  TABELA {tnum} — Rezerwy końcowe, {prod['label']}, T={Ti} dni (PLN)")
+        print(f"  {'':>12s} {'Loading 0%':>14s} {'Loading 10%':>14s} {'Loading 20%':>14s}")
+        for p, dlbl in [(params_d1,"Dawka 1"),(params_d2,"Dawka 2")]:
+            vals = []
+            for lam in LOADINGS:
+                res, t, _ = compute_product_reserve(p, prod, Ti, lam)
+                vals.append(res[-1])
+            print(f"  {dlbl:<12s} {vals[0]:>14,.0f} {vals[1]:>14,.0f} {vals[2]:>14,.0f}")
+
+print("\n" + "=" * 70)
+print("  TABELE 5.8–5.11 — Rezerwy produktowe")
+print("=" * 70)
+print_reserve_table(health, ["5.8", "5.9"])
+print_reserve_table(travel, ["5.10", "5.11"])
+
+# ============================================================
+# 4. TABLE 5.12 — Predicted vs actual reserves
+#    Predicted: solve ODE with D1 params over D2 window
+#    Actual: solve ODE with D2 params over D2 window
+# ============================================================
+print("\n" + "=" * 70)
+print("  TABELA 5.12 — Rezerwy predicted vs actual (30-dniowe, zdrowotne)")
+print("  Predicted = parametry D1, Actual = parametry D2")
+print("=" * 70)
+print(f"  {'Loading':<12s} {'Predicted':>14s} {'Actual':>14s} {'Różnica':>14s}")
+for lam, llbl in [(0,"0%"),(0.10,"10%"),(0.20,"20%")]:
+    # Predicted: use D1 params but solve for T=30
+    res_pred, t_pred, pi_pred = compute_product_reserve(params_d1, health, 30, lam)
+    # Actual: use D2 params, same premium as predicted
+    # Recompute with D2 dynamics but D1-based premium
+    pi_d1_fair, _ = compute_product_premium(params_d1, health, 30)
+    pi_applied = pi_d1_fair * (1 + lam)
+    # Solve D2 model
+    t2, Y2 = solve_model(params_d2, 30)
+    S2, V2, E2, I12, I22, I32, R2, D2 = Y2
+    prem2 = pi_applied * (S2 + V2)
+    ben2 = (health['b1']*I12 + health['b2']*I22 + health['b3']*I32 +
+            health['c_death']*params_d2['mu']*I32)
+    net2 = prem2 - ben2
+    res_act = np.zeros_like(t2)
+    for i in range(1, len(t2)):
+        res_act[i] = res_act[i-1] + 0.5*(net2[i-1]+net2[i])*(t2[i]-t2[i-1])
+    print(f"  {llbl:<12s} {res_pred[-1]:>14,.0f} {res_act[-1]:>14,.0f} {res_act[-1]-res_pred[-1]:>14,.0f}")
+
+# ============================================================
+# 5. TABLE 5.13 — Minimal loading lambda* for solvency
+# ============================================================
+def find_min_loading(p, prod, T, tol=1e-4):
+    """Bisection to find smallest lambda s.t. V(t)>=0 for all t in [0,T]."""
+    lo, hi = 0.0, 5.0  # search range
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        res, t, _ = compute_product_reserve(p, prod, T, mid)
+        if np.min(res) >= -1e-3:  # effectively >= 0
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+print("\n" + "=" * 70)
+print("  TABELA 5.13 — Minimalny loading λ* gwarantujący V(t)≥0")
+print("=" * 70)
+print(f"  {'Produkt / T':<35s} {'Dawka 1':>10s} {'Dawka 2':>10s}")
+for prod in [health, travel]:
+    for T in HORIZONS:
+        lam1 = find_min_loading(params_d1, prod, T)
+        lam2 = find_min_loading(params_d2, prod, T)
+        lbl = f"{prod['label']}, T={T}"
+        print(f"  {lbl:<35s} {lam1:>9.1%} {lam2:>9.1%}")
+
+# ============================================================
+# 6. TABLE 5.3 — RSE (SVEIRD vs SVEI3RD)
+#    Placeholder: needs observed data. Print formula reminder.
+# ============================================================
+print("\n" + "=" * 70)
+print("  TABELA 5.3 — RSE")
+print("=" * 70)
+print("  Wymaga danych obserwowanych z rozdziału 6.")
+print("  Formuła: RSE = sqrt(1/(n-p) * sum((y_hat - y_obs)^2))")
+print("  Policz osobno dla SVEIRD i SVEI3RD, dla I(t) i D(t).")
+
+# ============================================================
+# Reserve plot (Figure 5.1)
+# ============================================================
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+fig.suptitle("Funkcja rezerwy ubezpieczyciela — model SVEI3RD, woj. mazowieckie",
+             fontsize=13, fontweight='bold')
+for ax, r, label in [(axes[0], r1, "Dawka 1 ($R_0 = 2{,}99$)"),
+                       (axes[1], r2, "Dawka 2 ($R_0 = 1{,}73$)")]:
+    rv = r['reserve'] / 1e6
+    ax.plot(r['t'], rv, 'b-', lw=2)
+    ax.axhline(0, color='gray', ls='--', lw=0.8)
+    pk = np.argmax(r['reserve'])
+    ax.plot(r['t'][pk], rv[pk], 'ro', ms=8)
+    ax.annotate(f"max = {rv[pk]:.1f} mln\n(t = {r['t'][pk]:.0f} d.)",
+                xy=(r['t'][pk], rv[pk]), xytext=(r['t'][pk]+30, rv[pk]*0.85),
+                fontsize=9, arrowprops=dict(arrowstyle='->', color='red'))
+    ax.set_xlabel("Czas [dni]")
+    ax.set_ylabel("$V(\\bar{P}, t)$ [mln j.p.]")
+    ax.set_title(label)
+    ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig('/mnt/user-data/outputs/reserve_plot.png', dpi=150, bbox_inches='tight')
+print("\nWykres rezerwy zapisany: /mnt/user-data/outputs/reserve_plot.png")
